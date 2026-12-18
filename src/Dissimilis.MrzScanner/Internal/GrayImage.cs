@@ -158,35 +158,71 @@ internal sealed class GrayImage
         return result;
     }
 
-    /// <summary>Bilinear resize. Used to upscale tiny MRZ crops before matching.</summary>
+    /// <summary>Bicubic (Catmull-Rom) resize. Preserves stroke edges and inter-glyph gaps when upscaling tiny MRZ crops.</summary>
     public GrayImage Resize(int newWidth, int newHeight)
     {
         var result = new GrayImage(newWidth, newHeight);
         double scaleX = Width / (double)newWidth;
         double scaleY = Height / (double)newHeight;
+        int maxX = Width - 1;
+        int maxY = Height - 1;
+        byte[] src = Pixels;
+        byte[] dst = result.Pixels;
+
+        var ix = new int[newWidth * 4];
+        var wx = new float[newWidth * 4];
+        for (int x = 0; x < newWidth; x++)
+        {
+            double sx = (x + 0.5) * scaleX - 0.5;
+            int baseX = (int)Math.Floor(sx);
+            float fx = (float)(sx - baseX);
+            int o = x * 4;
+            ix[o] = Clamp(baseX - 1, 0, maxX);
+            ix[o + 1] = Clamp(baseX, 0, maxX);
+            ix[o + 2] = Clamp(baseX + 1, 0, maxX);
+            ix[o + 3] = Clamp(baseX + 2, 0, maxX);
+            CatmullRomWeights(fx, out wx[o], out wx[o + 1], out wx[o + 2], out wx[o + 3]);
+        }
+
         for (int y = 0; y < newHeight; y++)
         {
             double sy = (y + 0.5) * scaleY - 0.5;
-            int iy = (int)Math.Floor(sy);
-            double fy = sy - iy;
-            int y0 = Math.Max(0, Math.Min(Height - 1, iy));
-            int y1 = Math.Max(0, Math.Min(Height - 1, iy + 1));
+            int baseY = (int)Math.Floor(sy);
+            float fy = (float)(sy - baseY);
+            int row0 = Clamp(baseY - 1, 0, maxY) * Width;
+            int row1 = Clamp(baseY, 0, maxY) * Width;
+            int row2 = Clamp(baseY + 1, 0, maxY) * Width;
+            int row3 = Clamp(baseY + 2, 0, maxY) * Width;
+            CatmullRomWeights(fy, out float wy0, out float wy1, out float wy2, out float wy3);
+            int dstRow = y * newWidth;
             for (int x = 0; x < newWidth; x++)
             {
-                double sx = (x + 0.5) * scaleX - 0.5;
-                int ix = (int)Math.Floor(sx);
-                double fx = sx - ix;
-                int x0 = Math.Max(0, Math.Min(Width - 1, ix));
-                int x1 = Math.Max(0, Math.Min(Width - 1, ix + 1));
-                double value =
-                    Pixels[y0 * Width + x0] * (1 - fx) * (1 - fy) +
-                    Pixels[y0 * Width + x1] * fx * (1 - fy) +
-                    Pixels[y1 * Width + x0] * (1 - fx) * fy +
-                    Pixels[y1 * Width + x1] * fx * fy;
-                result.Pixels[y * newWidth + x] = (byte)Math.Round(value);
+                int o = x * 4;
+                int x0 = ix[o], x1 = ix[o + 1], x2 = ix[o + 2], x3 = ix[o + 3];
+                float w0 = wx[o], w1 = wx[o + 1], w2 = wx[o + 2], w3 = wx[o + 3];
+                float v0 = src[row0 + x0] * w0 + src[row0 + x1] * w1 + src[row0 + x2] * w2 + src[row0 + x3] * w3;
+                float v1 = src[row1 + x0] * w0 + src[row1 + x1] * w1 + src[row1 + x2] * w2 + src[row1 + x3] * w3;
+                float v2 = src[row2 + x0] * w0 + src[row2 + x1] * w1 + src[row2 + x2] * w2 + src[row2 + x3] * w3;
+                float v3 = src[row3 + x0] * w0 + src[row3 + x1] * w1 + src[row3 + x2] * w2 + src[row3 + x3] * w3;
+                int rounded = (int)Math.Round(v0 * wy0 + v1 * wy1 + v2 * wy2 + v3 * wy3);
+                dst[dstRow + x] = (byte)(rounded < 0 ? 0 : (rounded > 255 ? 255 : rounded));
             }
         }
         return result;
+    }
+
+    private static int Clamp(int v, int min, int max) => v < min ? min : (v > max ? max : v);
+
+    private static void CatmullRomWeights(float t, out float w0, out float w1, out float w2, out float w3)
+    {
+        // Keys cubic with a = -0.75 (crisp stroke preservation on upscaled small crops).
+        const float a = -0.75f;
+        float t2 = t * t;
+        float t3 = t2 * t;
+        w0 = a * (t3 - 2f * t2 + t);
+        w1 = (a + 2f) * t3 - (a + 3f) * t2 + 1f;
+        w2 = -(a + 2f) * t3 + (2f * a + 3f) * t2 - a * t;
+        w3 = a * (-t3 + t2);
     }
 
     /// <summary>

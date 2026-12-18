@@ -136,18 +136,26 @@ internal static class OcrTemplates
     public static float[] Downsample(float[] cell)
     {
         var coarse = new float[CoarseWidth * CoarseHeight];
+        Downsample(cell, coarse);
+        return coarse;
+    }
+
+    /// <summary>Averages 2x2 blocks of a full resolution template space image into a target buffer.</summary>
+    public static void Downsample(float[] cell, float[] coarse)
+    {
         for (int y = 0; y < CoarseHeight; y++)
         {
+            int sy0 = y * 2 * Width;
+            int sy1 = sy0 + Width;
+            int dstRow = y * CoarseWidth;
             for (int x = 0; x < CoarseWidth; x++)
             {
-                int sy = y * 2;
                 int sx = x * 2;
-                coarse[y * CoarseWidth + x] =
-                    (cell[sy * Width + sx] + cell[sy * Width + sx + 1] +
-                     cell[(sy + 1) * Width + sx] + cell[(sy + 1) * Width + sx + 1]) * 0.25f;
+                coarse[dstRow + x] =
+                    (cell[sy0 + sx] + cell[sy0 + sx + 1] +
+                     cell[sy1 + sx] + cell[sy1 + sx + 1]) * 0.25f;
             }
         }
-        return coarse;
     }
 
     /// <summary>Raw ink images in [0,1], for rendering synthetic MRZs in tests.</summary>
@@ -156,24 +164,7 @@ internal static class OcrTemplates
     public static int IndexOf(char c) => Alphabet.IndexOf(c);
 
     /// <summary>Normalizes a cell to zero mean and unit norm, matching the template space.</summary>
-    public static void Normalize(float[] cell)
-    {
-        double mean = 0;
-        for (int i = 0; i < cell.Length; i++)
-            mean += cell[i];
-        mean /= cell.Length;
-        double norm = 0;
-        for (int i = 0; i < cell.Length; i++)
-        {
-            cell[i] = (float)(cell[i] - mean);
-            norm += cell[i] * cell[i];
-        }
-        norm = Math.Sqrt(norm);
-        if (norm < 1e-6)
-            return;
-        for (int i = 0; i < cell.Length; i++)
-            cell[i] = (float)(cell[i] / norm);
-    }
+    public static void Normalize(float[] cell) => MathKernels.Normalize(cell);
 
     private static float[][][] BuildVariants()
     {

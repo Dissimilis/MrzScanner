@@ -204,10 +204,12 @@ internal static class MrzPipeline
             return result;
 
         // The arbitration search can manufacture passing checks on a digit
-        // row. Exhaustive search weeds those out through competition; the
-        // bounded SingleFrame search can't, so there validity only counts if
-        // it came without wholesale coercion.
-        bool validityTrusted = effort == MrzSearchEffort.Exhaustive || ranked.Coercions <= 2;
+        // row. Exhaustive search weeds those out through competition, except
+        // when heavy coercion (>= 3 substitutions) manufactures validity on a
+        // low-correlation non-MRZ band; require visual MRZ evidence then.
+        bool validityTrusted = effort == MrzSearchEffort.Exhaustive
+            ? (ranked.Coercions <= 2 || ranked.HypothesisScore >= 0.65 || ranked.Quality >= 0.70)
+            : ranked.Coercions <= 2;
         IReadOnlyList<MrzCaptureHint> hints = BuildHints(ranked);
         if ((ranked.Quality >= 0.75 && CountValidChecks(result.Checks) > 0) ||
             (result.IsValid && validityTrusted))
@@ -261,7 +263,8 @@ internal static class MrzPipeline
     private static bool IsConvincing(Ranked ranked)
     {
         return (ranked.Result.IsValid || CountValidChecks(ranked.Result.Checks) >= 3) &&
-               ranked.Coercions < 3;
+               ranked.Coercions < 3 &&
+               (ranked.HypothesisScore >= 0.60 || ranked.Quality >= 0.65);
     }
 
     /// <summary>
@@ -448,8 +451,8 @@ internal static class MrzPipeline
                 MrzResult result = ParseBand(band, format, parser, region, out double quality);
                 best = Better(best, new Ranked(result, hypothesisScore, band.Coercions, region, quality, stats));
 
-                // Variants only compete when the direct read looks bad.
-                if (CountValidChecks(result.Checks) < 3 || band.Coercions >= 3)
+                // Variants only compete when the direct read is invalid or heavily coerced.
+                if (!result.IsValid || band.CorrectionCount >= 3)
                 {
                     foreach (BandRead variant in shiftVariants)
                     {

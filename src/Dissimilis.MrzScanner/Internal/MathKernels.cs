@@ -35,6 +35,57 @@ internal static class MathKernels
         return sum;
     }
 
+    /// <summary>Normalizes a float buffer in-place to zero mean and unit L2 norm.</summary>
+    public static void Normalize(float[] data)
+    {
+        int length = data.Length;
+        if (length == 0)
+            return;
+#if NET8_0_OR_GREATER
+        if (Avx2.IsSupported)
+        {
+            NormalizeAvx(data);
+            return;
+        }
+#endif
+        int width = Vector<float>.Count;
+        var sumVec = Vector<float>.Zero;
+        int i = 0;
+        for (; i + width <= length; i += width)
+            sumVec += new Vector<float>(data, i);
+        float sum = Vector.Dot(sumVec, Vector<float>.One);
+        for (; i < length; i++)
+            sum += data[i];
+        float mean = sum / length;
+
+        var meanVec = new Vector<float>(mean);
+        var normVec = Vector<float>.Zero;
+        i = 0;
+        for (; i + width <= length; i += width)
+        {
+            var d = new Vector<float>(data, i) - meanVec;
+            d.CopyTo(data, i);
+            normVec += d * d;
+        }
+        float normSq = Vector.Dot(normVec, Vector<float>.One);
+        for (; i < length; i++)
+        {
+            float d = data[i] - mean;
+            data[i] = d;
+            normSq += d * d;
+        }
+        float norm = (float)Math.Sqrt(normSq);
+        if (norm < 1e-6f)
+            return;
+        float invNorm = 1f / norm;
+        var invVec = new Vector<float>(invNorm);
+        i = 0;
+        for (; i + width <= length; i += width)
+            (new Vector<float>(data, i) * invVec).CopyTo(data, i);
+        for (; i < length; i++)
+            data[i] *= invNorm;
+    }
+
     /// <summary>
     /// Dot product of one cell against consecutive rows of a flattened
     /// template bank. Processing four rows per pass reuses each cell load
@@ -144,6 +195,72 @@ internal static class MathKernels
         for (; i < length; i++)
             sum += a[i] * b[i];
         return sum;
+    }
+
+    private static void NormalizeAvx(float[] data)
+    {
+        int length = data.Length;
+        ref float r = ref MemoryMarshal.GetArrayDataReference(data);
+        var sum0 = Vector256<float>.Zero;
+        var sum1 = Vector256<float>.Zero;
+        int i = 0;
+        for (; i + 16 <= length; i += 16)
+        {
+            sum0 = Avx.Add(sum0, Vector256.LoadUnsafe(ref r, (nuint)i));
+            sum1 = Avx.Add(sum1, Vector256.LoadUnsafe(ref r, (nuint)(i + 8)));
+        }
+        float sum = Vector256.Sum(Avx.Add(sum0, sum1));
+        for (; i < length; i++)
+            sum += data[i];
+        float mean = sum / length;
+
+        var meanVec = Vector256.Create(mean);
+        var norm0 = Vector256<float>.Zero;
+        var norm1 = Vector256<float>.Zero;
+        i = 0;
+        if (Fma.IsSupported)
+        {
+            for (; i + 16 <= length; i += 16)
+            {
+                var d0 = Avx.Subtract(Vector256.LoadUnsafe(ref r, (nuint)i), meanVec);
+                var d1 = Avx.Subtract(Vector256.LoadUnsafe(ref r, (nuint)(i + 8)), meanVec);
+                Vector256.StoreUnsafe(d0, ref r, (nuint)i);
+                Vector256.StoreUnsafe(d1, ref r, (nuint)(i + 8));
+                norm0 = Fma.MultiplyAdd(d0, d0, norm0);
+                norm1 = Fma.MultiplyAdd(d1, d1, norm1);
+            }
+        }
+        else
+        {
+            for (; i + 16 <= length; i += 16)
+            {
+                var d0 = Avx.Subtract(Vector256.LoadUnsafe(ref r, (nuint)i), meanVec);
+                var d1 = Avx.Subtract(Vector256.LoadUnsafe(ref r, (nuint)(i + 8)), meanVec);
+                Vector256.StoreUnsafe(d0, ref r, (nuint)i);
+                Vector256.StoreUnsafe(d1, ref r, (nuint)(i + 8));
+                norm0 = Avx.Add(norm0, Avx.Multiply(d0, d0));
+                norm1 = Avx.Add(norm1, Avx.Multiply(d1, d1));
+            }
+        }
+        float normSq = Vector256.Sum(Avx.Add(norm0, norm1));
+        for (; i < length; i++)
+        {
+            float d = data[i] - mean;
+            data[i] = d;
+            normSq += d * d;
+        }
+        float norm = (float)Math.Sqrt(normSq);
+        if (norm < 1e-6f)
+            return;
+        var invVec = Vector256.Create(1f / norm);
+        i = 0;
+        for (; i + 16 <= length; i += 16)
+        {
+            Vector256.StoreUnsafe(Avx.Multiply(Vector256.LoadUnsafe(ref r, (nuint)i), invVec), ref r, (nuint)i);
+            Vector256.StoreUnsafe(Avx.Multiply(Vector256.LoadUnsafe(ref r, (nuint)(i + 8)), invVec), ref r, (nuint)(i + 8));
+        }
+        for (; i < length; i++)
+            data[i] /= norm;
     }
 #endif
 }

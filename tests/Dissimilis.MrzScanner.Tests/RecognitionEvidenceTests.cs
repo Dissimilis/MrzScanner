@@ -233,4 +233,74 @@ public class RecognitionEvidenceTests
         bool actual = (bool)plausible.Invoke(null, new object[] { band, MrzFormat.Td3, check })!;
         Assert.Equal(expected, actual);
     }
+
+    [Fact]
+    public void Country_prior_snaps_after_illegal_digits_are_removed()
+    {
+        BandRead band = Band(Passport);
+        // An illegal digit with a high raw score (0.99) would inflate currentScore
+        // above the 0.45 snap margin if ApplyCountryPrior ran before Alpha enforcement.
+        band.Lines[0][2] = new CellRead(new[] { '8', 'A', 'U' }, new[] { 0.99f, 0.50f, 0.40f }, Array.Empty<float>());
+        band.Lines[0][3] = new CellRead(new[] { 'T' }, new[] { 0.90f }, Array.Empty<float>());
+        band.Lines[0][4] = new CellRead(new[] { 'O' }, new[] { 0.90f }, Array.Empty<float>());
+        ChecksumArbitrator.Arbitrate(band, MrzFormat.Td3);
+        string issuing = band.LineText(0).Substring(2, 3);
+        Assert.True(CountryCodes.IsValid(issuing), $"Expected a valid ICAO code, got '{issuing}'.");
+        Assert.Equal("UTO", issuing);
+    }
+
+    [Theory]
+    [InlineData(0.55, 0.47, 5, false)]
+    [InlineData(0.75, 0.65, 5, true)]
+    [InlineData(0.55, 0.47, 2, true)]
+    public void Found_gate_requires_visual_evidence_for_heavily_coerced_valid_reads(
+        double hypothesisScore, double quality, int coercions, bool expectedFound)
+    {
+        BandRead band = Band(Passport, 0.80f);
+        MethodInfo parse = typeof(MrzPipeline).GetMethod("ParseBand", BindingFlags.NonPublic | BindingFlags.Static)!;
+        object?[] args = { band, MrzFormat.Td3, new MrzParser(), null, 0d };
+        var parsed = (MrzResult)parse.Invoke(null, args)!;
+        Assert.True(parsed.IsValid);
+
+        Type statsType = typeof(MrzPipeline).GetNestedType("CaptureStats", BindingFlags.NonPublic)!;
+        object stats = Activator.CreateInstance(statsType)!;
+        Type rankedType = typeof(MrzPipeline).GetNestedType("Ranked", BindingFlags.NonPublic)!;
+        object ranked = Activator.CreateInstance(rankedType, parsed, hypothesisScore, coercions, null, quality, stats)!;
+        MethodInfo gate = typeof(MrzPipeline).GetMethod("GateWeakFound", BindingFlags.NonPublic | BindingFlags.Static)!;
+        var result = (MrzResult)gate.Invoke(null, new[] { ranked, (object)MrzSearchEffort.Exhaustive })!;
+        Assert.Equal(expectedFound, result.MrzFound);
+    }
+
+    [Theory]
+    [InlineData(17)]
+    [InlineData(80)]
+    [InlineData(320)]
+    public void MathKernels_normalize_produces_zero_mean_and_unit_norm(int length)
+    {
+        var rng = new Random(length);
+        var data = new float[length];
+        for (int i = 0; i < length; i++)
+            data[i] = (float)(rng.NextDouble() * 200.0 - 50.0);
+
+        MathKernels.Normalize(data);
+
+        double sum = 0;
+        double normSq = 0;
+        for (int i = 0; i < length; i++)
+        {
+            sum += data[i];
+            normSq += data[i] * data[i];
+        }
+        Assert.InRange(Math.Abs(sum / length), 0, 1e-5);
+        Assert.InRange(Math.Abs(Math.Sqrt(normSq) - 1.0), 0, 1e-5);
+    }
+
+    [Fact]
+    public void MathKernels_normalize_leaves_constant_buffer_zero()
+    {
+        var data = new float[320];
+        Array.Fill(data, 42f);
+        MathKernels.Normalize(data);
+        Assert.All(data, v => Assert.Equal(0f, v));
+    }
 }

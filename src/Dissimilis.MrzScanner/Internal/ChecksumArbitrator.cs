@@ -122,9 +122,6 @@ internal static class ChecksumArbitrator
 
     private static void ApplyGrammar(BandRead band, MrzFormat format)
     {
-        ApplyDocumentCodePrior(band, format);
-        ApplyCountryPrior(band, format, FieldId.IssuingCountry);
-        ApplyCountryPrior(band, format, FieldId.Nationality);
         for (int line = 0; line < band.Lines.Count; line++)
         {
             List<CellRead> cells = band.Lines[line];
@@ -157,6 +154,12 @@ internal static class ChecksumArbitrator
             ApplyDigitPreference(cells, format, line);
             ApplyTrailingFillerPrior(cells, format, line);
         }
+        // Apply document-code and country priors after character classes are
+        // enforced so illegal digits never inflate currentScore and block a
+        // valid ICAO code snap.
+        ApplyDocumentCodePrior(band, format);
+        ApplyCountryPrior(band, format, FieldId.IssuingCountry);
+        ApplyCountryPrior(band, format, FieldId.Nationality);
     }
 
     /// <summary>
@@ -263,14 +266,23 @@ internal static class ChecksumArbitrator
         if (CountryCodes.IsValid(current))
             return;
 
+        // Cache each cell's score across A..Z and '<' so scanning all country
+        // codes never repeats template dot products.
+        Span<float> scores0 = stackalloc float[27];
+        Span<float> scores1 = stackalloc float[27];
+        Span<float> scores2 = stackalloc float[27];
+        FillAlphaScores(cells[0], scores0);
+        FillAlphaScores(cells[1], scores1);
+        FillAlphaScores(cells[2], scores2);
+
         float currentScore = cells[0].ChosenScore + cells[1].ChosenScore + cells[2].ChosenScore;
         string? bestCode = null;
         float bestScore = float.MinValue;
         foreach (string code in CountryCodes.All)
         {
-            float score = cells[0].ScoreAgainst(code[0]) +
-                          cells[1].ScoreAgainst(code[1]) +
-                          cells[2].ScoreAgainst(code[2]);
+            float score = scores0[AlphaIndex(code[0])] +
+                          scores1[AlphaIndex(code[1])] +
+                          scores2[AlphaIndex(code[2])];
             if (score > bestScore)
             {
                 bestScore = score;
@@ -280,11 +292,24 @@ internal static class ChecksumArbitrator
 
         if (bestCode is null || bestScore < currentScore - 0.45f)
             return;
+        Span<float> chosenScores = stackalloc float[3];
+        chosenScores[0] = scores0[AlphaIndex(bestCode[0])];
+        chosenScores[1] = scores1[AlphaIndex(bestCode[1])];
+        chosenScores[2] = scores2[AlphaIndex(bestCode[2])];
         for (int i = 0; i < 3; i++)
         {
             cells[i].Chosen = bestCode[i];
-            cells[i].ChosenScore = cells[i].ScoreAgainst(bestCode[i]);
+            cells[i].ChosenScore = chosenScores[i];
         }
+    }
+
+    private static int AlphaIndex(char c) => c == '<' ? 26 : c - 'A';
+
+    private static void FillAlphaScores(CellRead cell, Span<float> scores)
+    {
+        for (int i = 0; i < 26; i++)
+            scores[i] = cell.ScoreAgainst((char)('A' + i));
+        scores[26] = cell.ScoreAgainst('<');
     }
 
     /// <summary>Classify directly over the allowed subset when no stored candidate fits the class.</summary>
@@ -346,7 +371,7 @@ internal static class ChecksumArbitrator
         }
         var checkPosition = relation.CheckPosition ?? (checkField.Line, checkField.Start);
 
-        if (IsSatisfied(band, positions, checkPosition, relation) && DatesPlausible(band, format, relation))
+        if (IsSatisfied(band, checkPosition, relation) && DatesPlausible(band, format, relation))
             return true;
 
         // Search alternates for the least confident positions.
@@ -558,9 +583,11 @@ internal static class ChecksumArbitrator
     /// The structurally legal digits for a date field position, or null when
     /// the position is not inside a date field.
     /// </summary>
+    private static readonly FieldId[] DateFieldIds = { FieldId.BirthDate, FieldId.ExpiryDate };
+
     private static string? StructuralDateDigits(MrzFormat format, int line, int x)
     {
-        foreach (FieldId id in new[] { FieldId.BirthDate, FieldId.ExpiryDate })
+        foreach (FieldId id in DateFieldIds)
         {
             FieldDef? field = format.Field(id);
             if (field is null || field.Line != line || x < field.Start || x >= field.Start + field.Length)
@@ -583,7 +610,8 @@ internal static class ChecksumArbitrator
     /// </summary>
     private static bool DatesPlausible(BandRead band, MrzFormat format, CheckRelation relation)
     {
-        foreach (FieldId id in new[] { FieldId.BirthDate, FieldId.ExpiryDate })
+        Span<char> chars = stackalloc char[6];
+        foreach (FieldId id in DateFieldIds)
         {
             FieldDef? field = format.Field(id);
             if (field is null)
@@ -600,7 +628,6 @@ internal static class ChecksumArbitrator
             if (!covered)
                 continue;
 
-            var chars = new char[6];
             for (int i = 0; i < 6; i++)
                 chars[i] = band.Lines[field.Line][field.Start + i].Chosen;
             if (!PlausiblePair(chars[0], chars[1], 0, 99) ||
@@ -642,13 +669,7 @@ internal static class ChecksumArbitrator
             FieldDef? checkField = format.Field(relation.CheckField);
             if (checkField is null)
                 continue;
-            var positions = new List<(int Line, int Position)>();
-            foreach ((int line, int start, int length) in relation.Protects)
-            {
-                for (int i = 0; i < length; i++)
-                    positions.Add((line, start + i));
-            }
-            if (!IsSatisfied(band, positions, relation.CheckPosition ?? (checkField.Line, checkField.Start), relation))
+            if (!IsSatisfied(band, relation.CheckPosition ?? (checkField.Line, checkField.Start), relation))
                 return false;
         }
         return true;
@@ -656,7 +677,6 @@ internal static class ChecksumArbitrator
 
     private static bool IsSatisfied(
         BandRead band,
-        List<(int Line, int Position)> positions,
         (int Line, int Position) checkPosition,
         CheckRelation relation)
     {
@@ -664,15 +684,20 @@ internal static class ChecksumArbitrator
         int sum = 0;
         int index = 0;
         bool allFiller = true;
-        foreach ((int line, int x) in positions)
+        foreach ((int line, int start, int length) in relation.Protects)
         {
-            int value = CheckDigit.CharValue(band.Lines[line][x].Chosen);
-            if (value < 0)
-                return false;
-            if (band.Lines[line][x].Chosen != '<')
-                allFiller = false;
-            sum += value * WeightAt(index);
-            index++;
+            List<CellRead> row = band.Lines[line];
+            for (int i = 0; i < length; i++)
+            {
+                char ch = row[start + i].Chosen;
+                int value = CheckDigit.CharValue(ch);
+                if (value < 0)
+                    return false;
+                if (ch != '<')
+                    allFiller = false;
+                sum += value * WeightAt(index);
+                index++;
+            }
         }
 
         if (checkChar == '<')
